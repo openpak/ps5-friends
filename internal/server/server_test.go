@@ -1,12 +1,14 @@
 package server
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/openpak/ps5-common/accountcore"
 	"github.com/openpak/ps5-common/oauth"
 
 	"openpak/ps5-friends/internal/social"
@@ -19,13 +21,18 @@ type env struct {
 	srv *Server
 }
 
-func newEnv(t *testing.T) *env {
+func newEnvWithStore(t *testing.T, st social.Store) *env {
+	t.Helper()
 	sg, err := oauth.NewSigner([]byte(strings.Repeat("k", 32)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{Store: social.NewMemory()}
+	s := &Server{Store: st}
 	return &env{t, s.Handler(sg), sg, s}
+}
+
+func newEnv(t *testing.T) *env {
+	return newEnvWithStore(t, social.NewMemory())
 }
 
 func (e *env) do(acct, method, path, body string) *httptest.ResponseRecorder {
@@ -117,4 +124,30 @@ func TestPresence(t *testing.T) {
 	w := e.do("1", "GET", base+"2/basicPresences", "")
 	e.want(w, 200, `"availability":"unavailable"`)
 	e.want(w, 200, `"onlineStatus":"offline"`)
+}
+
+func TestCoreBackedHTTPFlowAndErrors(t *testing.T) {
+	ctx := context.Background()
+	mem := accountcore.NewMemory()
+	u1 := "11111111-1111-1111-1111-111111111111"
+	u2 := "22222222-2222-2222-2222-222222222222"
+	for _, p := range []struct{ u, s, oid string }{{u1, "1001", "Alice"}, {u2, "1002", "Bob"}} {
+		l, _ := mem.ReserveLink(ctx, p.u, accountcore.Namespace, p.s, "")
+		_, _ = mem.ActivateLink(ctx, l.LinkID, "")
+		_ = mem.SetLinkPublicCode(ctx, l.LinkID, p.oid, "")
+	}
+
+	e := newEnvWithStore(t, social.NewCore(mem, nil))
+	// Core UUID in OAuth token ("me") + PSN decimal id in URL path!
+	e.want(e.do(u1, "PUT", base+"me/friends/1002", ""), 204, "")
+	e.want(e.do(u2, "GET", base+"me/friends/receivedRequests", ""), 200, `"friends":["1001"]`)
+	e.want(e.do(u2, "PUT", base+"me/friends/1001", ""), 204, "")
+	e.want(e.do(u1, "GET", base+"me/friends", ""), 200, `"friends":["1002"]`)
+	e.want(e.do(u1, "PUT", base+"me/friends/9999", ""), 404, "Resource not found")
+
+	// Core down -> 502 Bad Gateway (never silently empty or open).
+	down := newEnvWithStore(t, social.NewCore(accountcore.NotConfigured{}, nil))
+	down.want(down.do(u1, "GET", base+"me/friends", ""), 502, "Social service unavailable")
+	down.want(down.do(u1, "PUT", base+"me/friends/1002", ""), 502, "Social service unavailable")
+	down.want(down.do(u1, "GET", base+"me/basicPresences", ""), 502, "Social service unavailable")
 }

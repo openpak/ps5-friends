@@ -1,9 +1,10 @@
 // Package social is the friend graph, block list and presence store behind
-// ps5-friends. Store is the seam: Memory is the only implementation today; a
-// later one talks to the OpenPak universal social service (see docs/deploy.md).
+// ps5-friends. Store is the seam: CoreStore fronts the OpenPak account core
+// (Social + Sessions) in production; Memory serves tests and PS5_DEV_MEMORY=1.
 package social
 
 import (
+	"context"
 	"errors"
 	"sort"
 	"sync"
@@ -23,9 +24,10 @@ const (
 
 // Errors returned by Store.
 var (
-	ErrSelf    = errors.New("cannot target yourself")
-	ErrBlocked = errors.New("blocked")
-	ErrNothing = errors.New("no such relationship")
+	ErrSelf     = errors.New("cannot target yourself")
+	ErrBlocked  = errors.New("blocked")
+	ErrNothing  = errors.New("no such relationship")
+	ErrNotFound = errors.New("account not found")
 )
 
 // Outcome of Request.
@@ -49,38 +51,38 @@ type GameTitle struct {
 	ConceptIconURL string `json:"conceptIconUrl,omitempty"`
 }
 
-// Presence is what an account last announced.
+// Presence is what an account last announced or what the core reports.
 type Presence struct {
 	Availability string // availableToPlay or unavailable
 	Platform     string // PS5 or ps4
 	Titles       []GameTitle
-	Set          bool // announced explicitly (PUT) rather than inferred
+	Set          bool // announced explicitly (PUT) or resolved from core session
+	Online       bool // true while a live session exists (or within TTL in Memory)
 	LastSeen     time.Time
 }
 
-// Store is the storage seam. All ids are PSN account id strings.
+// Store is the storage seam. All ids are PSN account id strings (or core UUIDs).
 type Store interface {
-	Friends(id string) []string  // sorted
-	Received(id string) []string // incoming requests, sorted
-	Sent(id string) []string     // outgoing requests, sorted
-	Blocks(id string) []string   // sorted
-	Relation(id, other string) Relation
-	IsBlocked(a, b string) bool               // either direction
-	Request(from, to string) (Outcome, error) // send, or accept an incoming request
-	Remove(id, other string) error            // unfriend, cancel or decline
-	Block(id, other string) error             // also severs friendship and requests
-	Unblock(id, other string) error
-	SetPresence(id string, p Presence)
-	Touch(id string) // token seen now
-	Presence(id string) (Presence, bool)
-	// Erase removes every friend, request, block and presence row that names any of ids, on
-	// either side, and reports the rows removed. Idempotent.
-	Erase(ids []string) (int, error)
+	Friends(ctx context.Context, id string) ([]string, error)  // sorted
+	Received(ctx context.Context, id string) ([]string, error) // incoming requests, sorted
+	Sent(ctx context.Context, id string) ([]string, error)     // outgoing requests, sorted
+	Blocks(ctx context.Context, id string) ([]string, error)   // sorted
+	Relation(ctx context.Context, id, other string) (Relation, error)
+	IsBlocked(ctx context.Context, a, b string) (bool, error)               // either direction
+	Request(ctx context.Context, from, to string) (Outcome, error)          // send, or accept an incoming request
+	Remove(ctx context.Context, id, other string) error                     // unfriend, cancel or decline
+	Block(ctx context.Context, id, other string) error                      // also severs friendship and requests
+	Unblock(ctx context.Context, id, other string) error
+	SetPresence(ctx context.Context, id string, p Presence) error
+	Touch(ctx context.Context, id string) // token seen now
+	Presence(ctx context.Context, id string) (Presence, bool, error)
+	// Erase drops any local state held for ids and reports the entries removed. Idempotent.
+	Erase(ctx context.Context, ids []string) (int, error)
 }
 
 type pair struct{ a, b string }
 
-// Memory is the in-memory Store. Safe for concurrent use.
+// Memory is the in-memory Store for unit tests and PS5_DEV_MEMORY=1. Safe for concurrent use.
 type Memory struct {
 	mu      sync.Mutex
 	friends map[pair]bool // both orders stored
@@ -106,51 +108,51 @@ func list(m map[pair]bool, pick func(pair) (string, bool)) []string {
 	return out
 }
 
-func (m *Memory) Friends(id string) []string {
+func (m *Memory) Friends(_ context.Context, id string) ([]string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return list(m.friends, func(k pair) (string, bool) { return k.b, k.a == id })
+	return list(m.friends, func(k pair) (string, bool) { return k.b, k.a == id }), nil
 }
 
-func (m *Memory) Received(id string) []string {
+func (m *Memory) Received(_ context.Context, id string) ([]string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return list(m.reqs, func(k pair) (string, bool) { return k.a, k.b == id })
+	return list(m.reqs, func(k pair) (string, bool) { return k.a, k.b == id }), nil
 }
 
-func (m *Memory) Sent(id string) []string {
+func (m *Memory) Sent(_ context.Context, id string) ([]string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return list(m.reqs, func(k pair) (string, bool) { return k.b, k.a == id })
+	return list(m.reqs, func(k pair) (string, bool) { return k.b, k.a == id }), nil
 }
 
-func (m *Memory) Blocks(id string) []string {
+func (m *Memory) Blocks(_ context.Context, id string) ([]string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return list(m.blocks, func(k pair) (string, bool) { return k.b, k.a == id })
+	return list(m.blocks, func(k pair) (string, bool) { return k.b, k.a == id }), nil
 }
 
-func (m *Memory) Relation(id, other string) Relation {
+func (m *Memory) Relation(_ context.Context, id, other string) (Relation, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	switch {
 	case m.friends[pair{id, other}]:
-		return RelFriend
+		return RelFriend, nil
 	case m.reqs[pair{id, other}]:
-		return RelRequested
+		return RelRequested, nil
 	case m.reqs[pair{other, id}]:
-		return RelRequesting
+		return RelRequesting, nil
 	}
-	return RelNone
+	return RelNone, nil
 }
 
-func (m *Memory) IsBlocked(a, b string) bool {
+func (m *Memory) IsBlocked(_ context.Context, a, b string) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.blocks[pair{a, b}] || m.blocks[pair{b, a}]
+	return m.blocks[pair{a, b}] || m.blocks[pair{b, a}], nil
 }
 
-func (m *Memory) Request(from, to string) (Outcome, error) {
+func (m *Memory) Request(_ context.Context, from, to string) (Outcome, error) {
 	if from == to {
 		return 0, ErrSelf
 	}
@@ -184,7 +186,7 @@ func (m *Memory) sever(a, b string) bool {
 	return any
 }
 
-func (m *Memory) Remove(id, other string) error {
+func (m *Memory) Remove(_ context.Context, id, other string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !m.sever(id, other) {
@@ -193,7 +195,7 @@ func (m *Memory) Remove(id, other string) error {
 	return nil
 }
 
-func (m *Memory) Block(id, other string) error {
+func (m *Memory) Block(_ context.Context, id, other string) error {
 	if id == other {
 		return ErrSelf
 	}
@@ -204,7 +206,7 @@ func (m *Memory) Block(id, other string) error {
 	return nil
 }
 
-func (m *Memory) Unblock(id, other string) error {
+func (m *Memory) Unblock(_ context.Context, id, other string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !m.blocks[pair{id, other}] {
@@ -214,43 +216,34 @@ func (m *Memory) Unblock(id, other string) error {
 	return nil
 }
 
-func (m *Memory) SetPresence(id string, p Presence) {
+func (m *Memory) SetPresence(_ context.Context, id string, p Presence) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	p.Set = true
+	p.Online = p.Availability != "unavailable"
 	p.LastSeen = m.now()
 	m.pres[id] = p
+	return nil
 }
 
-func (m *Memory) Touch(id string) {
+func (m *Memory) Touch(_ context.Context, id string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	p := m.pres[id]
+	p.Online = !p.Set || p.Availability != "unavailable"
 	p.LastSeen = m.now()
 	m.pres[id] = p
 }
 
-func (m *Memory) Presence(id string) (Presence, bool) {
+func (m *Memory) Presence(_ context.Context, id string) (Presence, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	p, ok := m.pres[id]
-	return p, ok
-}
-
-// erasePresence drops the transient presence of ids and reports how many entries it held.
-func (m *Memory) erasePresence(ids []string) int {
-	n := 0
-	for _, id := range ids {
-		if _, ok := m.pres[id]; ok {
-			delete(m.pres, id)
-			n++
-		}
-	}
-	return n
+	return p, ok, nil
 }
 
 // Erase implements Store.
-func (m *Memory) Erase(ids []string) (int, error) {
+func (m *Memory) Erase(_ context.Context, ids []string) (int, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	set := map[string]bool{}
@@ -266,5 +259,11 @@ func (m *Memory) Erase(ids []string) (int, error) {
 			}
 		}
 	}
-	return n + m.erasePresence(ids), nil
+	for _, id := range ids {
+		if _, ok := m.pres[id]; ok {
+			delete(m.pres, id)
+			n++
+		}
+	}
+	return n, nil
 }

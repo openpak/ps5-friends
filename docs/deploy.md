@@ -3,7 +3,7 @@
 ## Run
 
 ```sh
-cp example.env .env              # set PS5_TOKEN_KEY, same value as ps5-auth
+cp example.env .env              # set PS5_TOKEN_KEY, PS5_ACCOUNT_CORE_URL, PS5_ACCOUNT_CORE_TOKEN
 set -a; source .env; set +a
 GOWORK=off go run ./cmd/ps5-friends
 ```
@@ -20,10 +20,9 @@ docker build -t ps5-friends .
 | `PS5_ADDR` | no | `:8080` | HTTP listen address |
 | `PS5_TOKEN_KEY` | yes | | HMAC key for bearer tokens (>= 32 bytes), shared with ps5-auth |
 | `PS5_LOG_LEVEL` | no | `info` | `debug`, `info`, `warn`, `error` |
-| `PS5_DATABASE_URL` | yes | | Postgres URL (3-connection pool); the service exits without it unless `PS5_DEV_MEMORY=1`. Tables are created at start |
+| `PS5_ACCOUNT_CORE_URL` | yes | | OpenPak account core gRPC URL (e.g. `http://openpak-account:7000`); required unless `PS5_DEV_MEMORY=1` |
+| `PS5_ACCOUNT_CORE_TOKEN` | yes | | Account core internal key (`x-internal-key`); required with `PS5_ACCOUNT_CORE_URL` |
 | `PS5_DEV_MEMORY` | no | | `1`: keep state in memory, lost on restart (local development only) |
-
-The other `PS5_*` variables of ps5-common are read but unused (no database, no account core yet).
 
 ## Shared host: m.np.playstation.com
 
@@ -51,13 +50,12 @@ rule to `.../profiles` so nothing overlaps. The regex above must not be widened 
 
 ## Storage
 
-Friends, pending requests and blocks live in Postgres (`PS5_DATABASE_URL`; tables `ps5_friends`, `ps5_friend_requests`,
-`ps5_blocks`, created at start), so one database backup covers them. Presence is transient and stays in memory (the
-console re-announces it). The service exits without a database unless `PS5_DEV_MEMORY=1`.
-
-Why not the core Social service: it keys friendships by core account id and has no decline/cancel of a pending
-request and no block-severs-friendship, which the PSN userProfile API relies on. Moving the graph onto it is a
-later step (`prds/universal-social-prd.md`); the `social.Store` interface is the seam.
+`ps5-friends` has no database of its own. Friends, pending requests, blocks and interaction checks are served
+directly from the OpenPak account core (`openpak.account.v1.Social`), and live presence rides the account core's
+`Sessions` service (`RegisterSession`, `Heartbeat`, `ExpireSession`, `GetPresence`), with PSN 64-bit decimal
+account ids translated via the `ps5` link namespace. Only transient PS5-shaped presence display metadata
+(`gameTitleInfoList`, `platform`) is cached in memory for the duration of a session lease. The service refuses to
+start without `PS5_ACCOUNT_CORE_URL` and `PS5_ACCOUNT_CORE_TOKEN` unless `PS5_DEV_MEMORY=1`.
 
 ## Release
 
@@ -65,12 +63,7 @@ Tag `v*.*.*` publishes `ghcr.io/openpak/ps5-friends`; deployed hosts auto-update
 
 ## Account erasure
 
-`DELETE /internal/accounts/{account_id}/data` with `Authorization: Bearer <ACCOUNT_ERASE_KEY>` erases everything this service
-holds for a core account (UUID). It listens on `ERASE_ADDR` (default `:9099`, container network only, never published) and is
-only served when `ACCOUNT_ERASE_KEY` is set. The website finaliser calls `http://openpak-ps5-friends:9099`; the reply is
-`{"service":"ps5-friends","rows":N}`. The ids searched are the core account id and, when the core (`PS5_ACCOUNT_CORE_URL`) has an
-active `ps5` link for it, the link subject. If the core is configured but unreachable the call fails (500) rather than
-skipping data.
-
-Erased: friend rows (both directions), requests sent and received, blocks made and blocks against the account, and in-memory presence.
-Kept: nothing per account. Other people lose the friendship/block that referenced the erased account; their own other rows are untouched.
+`DELETE /internal/accounts/{account_id}/data` with `Authorization: Bearer <ACCOUNT_ERASE_KEY>` listens on
+`ERASE_ADDR` (default `:9099`, container network only, never published) when `ACCOUNT_ERASE_KEY` is set. Durable
+friendships, requests and blocks are owned and erased by the account core itself; this endpoint drops any
+ephemeral PS5 presence cache entries and expires tracked sessions for the account.

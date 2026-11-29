@@ -17,7 +17,6 @@ import (
 	"github.com/openpak/ps5-common/erase"
 	"github.com/openpak/ps5-common/httpx"
 	"github.com/openpak/ps5-common/oauth"
-	"github.com/openpak/ps5-common/pgdb"
 
 	"openpak/ps5-friends/internal/server"
 	"openpak/ps5-friends/internal/social"
@@ -41,24 +40,8 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
 	var store social.Store
-	if cfg.DatabaseURL == "" && config.DevMemory(os.Getenv) {
-		log.Warn("PS5_DEV_MEMORY=1: friends are kept in memory and lost on restart (development only)")
-		store = social.NewMemory()
-	} else {
-		pool, err := pgdb.Open(ctx, cfg.DatabaseURL, pgdb.DefaultMaxConns)
-		if err != nil {
-			log.Error("database", "err", err)
-			os.Exit(2)
-		}
-		defer pool.Close()
-		if store, err = social.NewPostgres(ctx, pool, log); err != nil {
-			log.Error("database schema", "err", err)
-			os.Exit(2)
-		}
-		log.Info("friends stored in Postgres")
-	}
-	s := &server.Server{Store: store}
 	var core accountcore.Core
 	if cfg.CoreURL != "" {
 		c, err := accountcore.New(cfg.CoreURL, cfg.CoreToken, nil)
@@ -67,10 +50,20 @@ func main() {
 			os.Exit(2)
 		}
 		core = c
+		store = social.NewCore(c, log)
+		log.Info("friends fronted by account core", "url", cfg.CoreURL)
+	} else if !config.DevMemory(os.Getenv) {
+		log.Error("PS5_ACCOUNT_CORE_URL and PS5_ACCOUNT_CORE_TOKEN are required (PS5_DEV_MEMORY=1 only for local development)")
+		os.Exit(2)
+	} else {
+		log.Warn("PS5_DEV_MEMORY=1: friends are kept in memory and lost on restart (development only)")
+		store = social.NewMemory()
 	}
+
+	s := &server.Server{Store: store}
 	eraseKey := os.Getenv("ACCOUNT_ERASE_KEY")
 	go erase.Serve(ctx, os.Getenv("ERASE_ADDR"), eraseKey, erase.Handler("ps5-friends", eraseKey, core,
-		func(_ context.Context, ids []string) (int, error) { return store.Erase(ids) }, log), log)
+		func(ctx context.Context, ids []string) (int, error) { return store.Erase(ctx, ids) }, log), log)
 	srv := &http.Server{Addr: cfg.Addr, Handler: httpx.Logger(log, s.Handler(signer)), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()

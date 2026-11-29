@@ -1,5 +1,9 @@
 # Changelog: ps5-friends
 
+## v0.3.0 (2026-11-29)
+
+- Core-backed retrofit (`openpak/prds#54`): dropped private Postgres store (`pgx/v5`), now fronts `account` core (`Social` + `Sessions`) via `ps5-common v0.3.0` (`PS5_ACCOUNT_CORE_URL` / `PS5_ACCOUNT_CORE_TOKEN` required unless `PS5_DEV_MEMORY=1`). Supports PSN decimal IDs and core UUIDs; cross-console presence rides `account` core `Sessions`.
+
 ## v0.2.0 (2026-11-04)
 
 - Account erasure (card #120): `DELETE /internal/accounts/{account_id}/data` (bearer `ACCOUNT_ERASE_KEY`, listener `ERASE_ADDR`,

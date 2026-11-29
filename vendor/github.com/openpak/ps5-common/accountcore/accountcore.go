@@ -26,6 +26,8 @@ import (
 const (
 	linksService    = "/openpak.account.v1.Links/"
 	identityService = "/openpak.account.v1.Identity/"
+	socialService   = "/openpak.account.v1.Social/"
+	sessionsService = "/openpak.account.v1.Sessions/"
 )
 
 // LinkState mirrors openpak.account.v1.LinkState.
@@ -65,10 +67,13 @@ type Link struct {
 
 // gRPC status codes the callers care about.
 const (
-	CodeNotFound        = 5
-	CodeAlreadyExists   = 6
-	CodeFailedPrecond   = 9
-	CodeUnauthenticated = 16
+	CodeInvalidArgument  = 3
+	CodeNotFound         = 5
+	CodeAlreadyExists    = 6
+	CodePermissionDenied = 7
+	CodeFailedPrecond    = 9
+	CodeUnavailable      = 14
+	CodeUnauthenticated  = 16
 )
 
 // Error is a non-OK gRPC status.
@@ -85,6 +90,24 @@ func (e *Error) Error() string {
 func IsNotFound(err error) bool {
 	var e *Error
 	return errors.As(err, &e) && e.Code == CodeNotFound
+}
+
+// IsInvalidArgument reports a gRPC InvalidArgument.
+func IsInvalidArgument(err error) bool {
+	var e *Error
+	return errors.As(err, &e) && e.Code == CodeInvalidArgument
+}
+
+// IsPermissionDenied reports a gRPC PermissionDenied.
+func IsPermissionDenied(err error) bool {
+	var e *Error
+	return errors.As(err, &e) && e.Code == CodePermissionDenied
+}
+
+// IsFailedPrecondition reports a gRPC FailedPrecondition.
+func IsFailedPrecondition(err error) bool {
+	var e *Error
+	return errors.As(err, &e) && e.Code == CodeFailedPrecond
 }
 
 // Client talks to one account core. Zero timeout means 5 seconds per call.
@@ -229,7 +252,7 @@ func (c *Client) call(ctx context.Context, method string, req pb) ([]byte, error
 		return nil, fmt.Errorf("account core: %w", err)
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
 		return nil, fmt.Errorf("account core: %w", err)
 	}
@@ -262,8 +285,7 @@ func (c *Client) call(ctx context.Context, method string, req pb) ([]byte, error
 	return body[5:], nil
 }
 
-// pb is a protobuf message under construction (strings only: all the request
-// fields here are strings).
+// pb is a protobuf message under construction.
 type pb []byte
 
 func (p *pb) str(field int, s string) {
@@ -273,6 +295,62 @@ func (p *pb) str(field int, s string) {
 	*p = binary.AppendUvarint(*p, uint64(field)<<3|2)
 	*p = binary.AppendUvarint(*p, uint64(len(s)))
 	*p = append(*p, s...)
+}
+
+func (p *pb) varint(field int, v uint64) {
+	if v == 0 {
+		return
+	}
+	*p = binary.AppendUvarint(*p, uint64(field)<<3)
+	*p = binary.AppendUvarint(*p, v)
+}
+
+func (p *pb) msg(field int, m pb) {
+	*p = binary.AppendUvarint(*p, uint64(field)<<3|2)
+	*p = binary.AppendUvarint(*p, uint64(len(m)))
+	*p = append(*p, m...)
+}
+
+// parseRepeatedBytes collects every length-delimited field with tag `field` in wire order.
+func parseRepeatedBytes(b []byte, field int) [][]byte {
+	var out [][]byte
+	for len(b) > 0 {
+		tag, n := binary.Uvarint(b)
+		if n <= 0 {
+			break
+		}
+		b = b[n:]
+		switch tag & 7 {
+		case 0:
+			_, n := binary.Uvarint(b)
+			if n <= 0 {
+				return out
+			}
+			b = b[n:]
+		case 1:
+			if len(b) < 8 {
+				return out
+			}
+			b = b[8:]
+		case 2:
+			l, n := binary.Uvarint(b)
+			if n <= 0 || uint64(len(b)-n) < l {
+				return out
+			}
+			if int(tag>>3) == field {
+				out = append(out, b[n:n+int(l)])
+			}
+			b = b[n+int(l):]
+		case 5:
+			if len(b) < 4 {
+				return out
+			}
+			b = b[4:]
+		default:
+			return out
+		}
+	}
+	return out
 }
 
 type fields struct {

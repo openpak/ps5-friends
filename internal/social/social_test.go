@@ -1,52 +1,71 @@
 package social
 
-import "testing"
+import (
+	"context"
+	"testing"
+)
 
 func TestRequestAcceptBlock(t *testing.T) {
+	ctx := context.Background()
 	m := NewMemory()
-	if o, _ := m.Request("1", "2"); o != Sent {
-		t.Fatal(o)
+	if o, err := m.Request(ctx, "1", "2"); err != nil || o != Sent {
+		t.Fatal(o, err)
 	}
-	if o, _ := m.Request("1", "2"); o != AlreadySent {
-		t.Fatal(o)
+	if o, err := m.Request(ctx, "1", "2"); err != nil || o != AlreadySent {
+		t.Fatal(o, err)
 	}
-	if o, _ := m.Request("2", "1"); o != Accepted {
-		t.Fatal(o)
+	if o, err := m.Request(ctx, "2", "1"); err != nil || o != Accepted {
+		t.Fatal(o, err)
 	}
-	if m.Relation("1", "2") != RelFriend {
-		t.Fatal("not friends")
+	if rel, err := m.Relation(ctx, "1", "2"); err != nil || rel != RelFriend {
+		t.Fatal("not friends", rel, err)
 	}
-	m.Block("1", "2")
-	if m.Relation("2", "1") != RelNone || !m.IsBlocked("2", "1") {
+	if err := m.Block(ctx, "1", "2"); err != nil {
+		t.Fatal(err)
+	}
+	if rel, _ := m.Relation(ctx, "2", "1"); rel != RelNone {
 		t.Fatal("block did not sever")
+	}
+	if blk, _ := m.IsBlocked(ctx, "2", "1"); !blk {
+		t.Fatal("block not recorded")
 	}
 }
 
 func TestMemoryEraseRemovesBothSidesOnly(t *testing.T) {
+	ctx := context.Background()
 	m := NewMemory()
-	m.Request("1", "2")
-	m.Request("2", "1") // friends 1<->2
-	m.Request("3", "1") // request into 1
-	m.Request("1", "4") // request out of 1
-	m.Block("1", "5")
-	m.Block("6", "1") // someone else blocked 1
-	m.Request("7", "8")
-	m.Request("8", "7") // unrelated friends
-	m.Block("7", "9")
-	m.SetPresence("1", Presence{})
-	n, err := m.Erase([]string{"1"})
+	_, _ = m.Request(ctx, "1", "2")
+	_, _ = m.Request(ctx, "2", "1") // friends 1<->2
+	_, _ = m.Request(ctx, "3", "1") // request into 1
+	_, _ = m.Request(ctx, "1", "4") // request out of 1
+	_ = m.Block(ctx, "1", "5")
+	_ = m.Block(ctx, "6", "1") // someone else blocked 1
+	_, _ = m.Request(ctx, "7", "8")
+	_, _ = m.Request(ctx, "8", "7") // unrelated friends
+	_ = m.Block(ctx, "7", "9")
+	_ = m.SetPresence(ctx, "1", Presence{})
+	n, err := m.Erase(ctx, []string{"1"})
 	if err != nil || n != 7 { // 2 friend rows + 2 requests + 2 blocks + presence
 		t.Fatalf("n=%d err=%v", n, err)
 	}
 	for _, id := range []string{"2", "3", "4", "5", "6"} {
-		if len(m.Friends(id))+len(m.Received(id))+len(m.Sent(id))+len(m.Blocks(id)) != 0 || m.Relation(id, "1") != RelNone || m.IsBlocked(id, "1") {
+		f, _ := m.Friends(ctx, id)
+		r, _ := m.Received(ctx, id)
+		s, _ := m.Sent(ctx, id)
+		b, _ := m.Blocks(ctx, id)
+		rel, _ := m.Relation(ctx, id, "1")
+		blk, _ := m.IsBlocked(ctx, id, "1")
+		if len(f)+len(r)+len(s)+len(b) != 0 || rel != RelNone || blk {
 			t.Fatalf("%s still references 1", id)
 		}
 	}
-	if m.Relation("7", "8") != RelFriend || len(m.Blocks("7")) != 1 {
+	if rel, _ := m.Relation(ctx, "7", "8"); rel != RelFriend {
 		t.Fatal("unrelated accounts touched")
 	}
-	if n, err := m.Erase([]string{"1"}); err != nil || n != 0 {
+	if bs, _ := m.Blocks(ctx, "7"); len(bs) != 1 {
+		t.Fatal("unrelated block touched")
+	}
+	if n, err := m.Erase(ctx, []string{"1"}); err != nil || n != 0 {
 		t.Fatalf("second run n=%d err=%v", n, err)
 	}
 }

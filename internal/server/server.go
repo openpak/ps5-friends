@@ -4,6 +4,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strconv"
@@ -26,9 +27,10 @@ const PresenceTTL = 5 * time.Minute
 
 // PSN-shaped error codes. The numeric values are placeholders (unverified).
 const (
-	codeBadRequest = 2240001
-	codeForbidden  = 2240526
-	codeNotFound   = 2240002
+	codeBadRequest  = 2240001
+	codeForbidden   = 2240526
+	codeNotFound    = 2240002
+	codeUnavailable = 2240500
 )
 
 // Server serves the friends API.
@@ -62,7 +64,7 @@ func (s *Server) Handler(v oauth.Verifier) http.Handler {
 func (s *Server) touch(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if c, ok := oauth.FromContext(r.Context()); ok {
-			s.Store.Touch(c.AccountID)
+			s.Store.Touch(r.Context(), c.AccountID)
 		}
 		next(w, r)
 	}
@@ -72,8 +74,22 @@ func bad(w http.ResponseWriter, msg string) { httpx.WriteError(w, 400, codeBadRe
 func forbidden(w http.ResponseWriter) {
 	httpx.WriteError(w, 403, codeForbidden, "Not permitted by access control")
 }
+func notFound(w http.ResponseWriter) {
+	httpx.WriteError(w, 404, codeNotFound, "Resource not found")
+}
+func unavailable(w http.ResponseWriter) {
+	httpx.WriteError(w, http.StatusBadGateway, codeUnavailable, "Social service unavailable")
+}
 
-// ids resolves {id} ("me" or an account id) and the caller.
+func validAccountID(id string) bool {
+	if ids.IsUUID(id) {
+		return true
+	}
+	_, err := ids.ParseAccountID(id)
+	return err == nil
+}
+
+// target resolves {name} ("me" or a PSN decimal account id / core UUID) and the caller.
 func target(w http.ResponseWriter, r *http.Request, name string) (me, id string, ok bool) {
 	c, _ := oauth.FromContext(r.Context())
 	me = c.AccountID
@@ -81,7 +97,7 @@ func target(w http.ResponseWriter, r *http.Request, name string) (me, id string,
 	if id == "me" {
 		id = me
 	}
-	if _, err := ids.ParseAccountID(id); err != nil {
+	if !validAccountID(id) {
 		bad(w, "Invalid account id")
 		return "", "", false
 	}
@@ -135,16 +151,42 @@ func writeList(w http.ResponseWriter, r *http.Request, all []string) {
 	httpx.WriteJSON(w, 200, listBody{Friends: items, TotalItemCount: total, NextOffset: next, PreviousOffset: prev})
 }
 
+func writeStoreErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, social.ErrSelf):
+		bad(w, "Cannot target yourself")
+	case errors.Is(err, social.ErrBlocked):
+		forbidden(w)
+	case errors.Is(err, social.ErrNothing), errors.Is(err, social.ErrNotFound):
+		notFound(w)
+	default:
+		unavailable(w)
+	}
+}
+
 func (s *Server) listFriends(w http.ResponseWriter, r *http.Request) {
 	me, id, ok := target(w, r, "id")
 	if !ok {
 		return
 	}
-	if id != me && (s.Store.Relation(me, id) != social.RelFriend) {
-		forbidden(w)
+	ctx := r.Context()
+	if id != me {
+		rel, err := s.Store.Relation(ctx, me, id)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		if rel != social.RelFriend {
+			forbidden(w)
+			return
+		}
+	}
+	all, err := s.Store.Friends(ctx, id)
+	if err != nil {
+		writeStoreErr(w, err)
 		return
 	}
-	writeList(w, r, s.Store.Friends(id))
+	writeList(w, r, all)
 }
 
 // friendLeaf serves GET .../friends/receivedRequests and .../friends/requests
@@ -156,15 +198,25 @@ func (s *Server) friendLeaf(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return
 		}
-		writeList(w, r, s.Store.Received(me))
+		all, err := s.Store.Received(r.Context(), me)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		writeList(w, r, all)
 	case "sentRequests":
 		me, ok := ownOnly(w, r)
 		if !ok {
 			return
 		}
-		writeList(w, r, s.Store.Sent(me))
+		all, err := s.Store.Sent(r.Context(), me)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		writeList(w, r, all)
 	default:
-		httpx.WriteError(w, 404, codeNotFound, "Resource not found")
+		notFound(w)
 	}
 }
 
@@ -177,14 +229,12 @@ func (s *Server) requestFriend(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	_, err := s.Store.Request(me, other)
+	_, err := s.Store.Request(r.Context(), me, other)
 	switch {
 	case errors.Is(err, social.ErrSelf):
 		bad(w, "Cannot send a friend request to yourself")
-	case errors.Is(err, social.ErrBlocked):
-		forbidden(w)
 	case err != nil:
-		httpx.WriteError(w, 500, 1, "Internal error")
+		writeStoreErr(w, err)
 	default:
 		w.WriteHeader(http.StatusNoContent)
 	}
@@ -199,20 +249,11 @@ func (s *Server) removeFriend(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := s.Store.Remove(me, other); err != nil {
-		notFoundOrInternal(w, err)
+	if err := s.Store.Remove(r.Context(), me, other); err != nil {
+		writeStoreErr(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
-}
-
-// notFoundOrInternal answers 404 for "no such relationship" and 500 for a storage failure.
-func notFoundOrInternal(w http.ResponseWriter, err error) {
-	if errors.Is(err, social.ErrNothing) {
-		httpx.WriteError(w, 404, codeNotFound, "Resource not found")
-		return
-	}
-	httpx.WriteError(w, 500, 1, "Internal error")
 }
 
 func (s *Server) summary(w http.ResponseWriter, r *http.Request) {
@@ -224,7 +265,12 @@ func (s *Server) summary(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	httpx.WriteJSON(w, 200, map[string]any{"friendRelation": string(s.Store.Relation(me, other)), "accountId": other})
+	rel, err := s.Store.Relation(r.Context(), me, other)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	httpx.WriteJSON(w, 200, map[string]any{"friendRelation": string(rel), "accountId": other})
 }
 
 func (s *Server) listBlocks(w http.ResponseWriter, r *http.Request) {
@@ -232,7 +278,12 @@ func (s *Server) listBlocks(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	items, total, next, prev := page(r, s.Store.Blocks(me))
+	all, err := s.Store.Blocks(r.Context(), me)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	items, total, next, prev := page(r, all)
 	httpx.WriteJSON(w, 200, map[string]any{"blockList": items, "totalItemCount": total, "nextOffset": next, "previousOffset": prev})
 }
 
@@ -245,11 +296,11 @@ func (s *Server) block(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := s.Store.Block(me, other); err != nil {
+	if err := s.Store.Block(r.Context(), me, other); err != nil {
 		if errors.Is(err, social.ErrSelf) {
 			bad(w, "Cannot block yourself")
 		} else {
-			httpx.WriteError(w, 500, 1, "Internal error")
+			writeStoreErr(w, err)
 		}
 		return
 	}
@@ -265,8 +316,8 @@ func (s *Server) unblock(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := s.Store.Unblock(me, other); err != nil {
-		notFoundOrInternal(w, err)
+	if err := s.Store.Unblock(r.Context(), me, other); err != nil {
+		writeStoreErr(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -285,21 +336,27 @@ type basicPresence struct {
 	GameTitleInfoList []social.GameTitle `json:"gameTitleInfoList,omitempty"`
 }
 
-func (s *Server) presenceOf(id string) basicPresence {
-	p, known := s.Store.Presence(id)
+func (s *Server) presenceOf(ctx context.Context, id string) (basicPresence, error) {
+	p, known, err := s.Store.Presence(ctx, id)
+	if err != nil {
+		return basicPresence{}, err
+	}
 	plat := p.Platform
 	if plat == "" {
 		plat = "PS5"
 	}
 	out := basicPresence{Availability: "unavailable", PrimaryPlatform: platformInfo{OnlineStatus: "offline", Platform: plat}}
 	if !known {
-		return out
+		return out, nil
 	}
-	seen := p.LastSeen.UTC().Format("2006-01-02T15:04:05.000Z")
-	if s.Now().Sub(p.LastSeen) > PresenceTTL {
+	seen := ""
+	if !p.LastSeen.IsZero() {
+		seen = p.LastSeen.UTC().Format("2006-01-02T15:04:05.000Z")
+	}
+	if !p.Online || (!p.LastSeen.IsZero() && s.Now().Sub(p.LastSeen) > PresenceTTL) {
 		out.LastAvailableDate = seen
 		out.PrimaryPlatform.LastOnlineDate = seen
-		return out
+		return out, nil
 	}
 	av := "availableToPlay"
 	if p.Set && p.Availability != "" {
@@ -312,7 +369,7 @@ func (s *Server) presenceOf(id string) basicPresence {
 	if p.Set {
 		out.GameTitleInfoList = p.Titles
 	}
-	return out
+	return out, nil
 }
 
 func (s *Server) getPresence(w http.ResponseWriter, r *http.Request) {
@@ -320,11 +377,29 @@ func (s *Server) getPresence(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if id != me && (s.Store.Relation(me, id) != social.RelFriend || s.Store.IsBlocked(me, id)) {
-		forbidden(w)
+	ctx := r.Context()
+	if id != me {
+		rel, err := s.Store.Relation(ctx, me, id)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		blocked, err := s.Store.IsBlocked(ctx, me, id)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		if rel != social.RelFriend || blocked {
+			forbidden(w)
+			return
+		}
+	}
+	bp, err := s.presenceOf(ctx, id)
+	if err != nil {
+		writeStoreErr(w, err)
 		return
 	}
-	httpx.WriteJSON(w, 200, map[string]any{"basicPresence": s.presenceOf(id)})
+	httpx.WriteJSON(w, 200, map[string]any{"basicPresence": bp})
 }
 
 // putPresence is an OpenPak extension: the console (or a patch) announces its
@@ -347,6 +422,9 @@ func (s *Server) putPresence(w http.ResponseWriter, r *http.Request) {
 		bad(w, "Invalid availability")
 		return
 	}
-	s.Store.SetPresence(me, social.Presence{Availability: b.Availability, Platform: b.Platform, Titles: b.GameTitleInfoList})
+	if err := s.Store.SetPresence(r.Context(), me, social.Presence{Availability: b.Availability, Platform: b.Platform, Titles: b.GameTitleInfoList}); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
 }

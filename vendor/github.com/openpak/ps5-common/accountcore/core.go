@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 )
 
 // Namespace is the account-core namespace of the PS5 adapter. ConsoleNamespace
@@ -55,13 +56,37 @@ func (NotConfigured) VerifyPassword(context.Context, string, string) (string, in
 	return "", 0, ErrNotConfigured
 }
 
-// Memory is an in-memory Core with the account core's semantics (unknown
-// subject is NotFound, activate only from pending, one subject per namespace).
+type memPair struct{ a, b string }
+
+type memSession struct {
+	id        string
+	accountID string
+	namespace string
+	titleID   string
+	endpoint  string
+	client    string
+	os        string
+	since     time.Time
+	expires   time.Time
+}
+
+// Memory is an in-memory Core (plus SocialCore and SessionsCore) with the account core's
+// semantics (unknown subject is NotFound, activate only from pending, one subject per namespace).
 type Memory struct {
 	mu        sync.Mutex
 	links     map[string]*Link // by id
 	accounts  map[string]memAccount
 	nextLinkN int
+
+	// Social state (by core account id).
+	friends map[memPair]int64 // both directions -> accepted unix time
+	reqs    map[memPair]int64 // requester -> addressee -> created unix time
+	blocks  map[memPair]int64 // blocker -> blocked -> created unix time
+
+	// Live sessions (by session id).
+	sessions  map[string]*memSession
+	nextSessN int
+	now       func() time.Time
 }
 
 type memAccount struct {
@@ -71,7 +96,29 @@ type memAccount struct {
 
 // NewMemory returns an empty Memory.
 func NewMemory() *Memory {
-	return &Memory{links: map[string]*Link{}, accounts: map[string]memAccount{}}
+	return &Memory{
+		links:    map[string]*Link{},
+		accounts: map[string]memAccount{},
+		friends:  map[memPair]int64{},
+		reqs:     map[memPair]int64{},
+		blocks:   map[memPair]int64{},
+		sessions: map[string]*memSession{},
+		now:      time.Now,
+	}
+}
+
+func (m *Memory) clock() time.Time {
+	if m.now != nil {
+		return m.now()
+	}
+	return time.Now()
+}
+
+// SetNow overrides the clock used by Memory for session leases and timestamps (tests).
+func (m *Memory) SetNow(fn func() time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.now = fn
 }
 
 // AddAccount registers a password-verifiable account (status StatusActive for a normal one).
