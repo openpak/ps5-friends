@@ -287,7 +287,13 @@ func (c *CoreStore) Remove(ctx context.Context, id, other string) error {
 	if rel != accountcore.RelFriends && rel != accountcore.RelPendingIncoming && rel != accountcore.RelPendingOutgoing {
 		return ErrNothing
 	}
-	return c.core.RemoveFriend(ctx, a, b)
+	if err := c.core.RemoveFriend(ctx, a, b); err != nil {
+		if accountcore.IsPermissionDenied(err) {
+			return ErrBlocked
+		}
+		return err
+	}
+	return nil
 }
 
 func (c *CoreStore) Block(ctx context.Context, id, other string) error {
@@ -307,9 +313,18 @@ func (c *CoreStore) Block(ctx context.Context, id, other string) error {
 	}
 	// PSN semantics: blocking severs any existing friendship or pending request.
 	if err := c.core.RemoveFriend(ctx, a, b); err != nil {
+		if accountcore.IsPermissionDenied(err) {
+			return ErrBlocked
+		}
 		return err
 	}
-	return c.core.Block(ctx, a, b)
+	if err := c.core.Block(ctx, a, b); err != nil {
+		if accountcore.IsPermissionDenied(err) {
+			return ErrBlocked
+		}
+		return err
+	}
+	return nil
 }
 
 func (c *CoreStore) Unblock(ctx context.Context, id, other string) error {
